@@ -1,0 +1,5 @@
+faster-whisper==1.0.3
+tqdm==4.66.4
+requests==2.32.3
+torch>=2.0.0
+numpy>=1.24.0
