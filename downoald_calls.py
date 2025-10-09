@@ -8,6 +8,7 @@ OUTPUT_DIR = "downloads"
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 def get_files_from_folder(folder_id):
+    """Get all files metadata from a Google Drive folder"""
     files = []
     page_token = None
     while True:
@@ -27,9 +28,10 @@ def get_files_from_folder(folder_id):
     return files
 
 def download_file(file_id, file_name):
+    """Download single file from Google Drive if it does not exist"""
     path = os.path.join(OUTPUT_DIR, file_name)
     if os.path.exists(path):
-        print(f"⏭ Уже есть: {file_name}")
+        print(f"⏭ Already exists: {file_name}")
         return
     url = f"https://drive.google.com/uc?export=download&id={file_id}"
     with requests.get(url, stream=True) as r:
@@ -43,12 +45,12 @@ def download_file(file_id, file_name):
                 bar.update(len(chunk))
 
 def download_all():
-    """Скачивает все аудиофайлы из указанной папки Google Drive"""
-    print("📂 Получаем список файлов...")
+    """Download all audio files from a Google Drive folder"""
+    print("📂 Fetching file list...")
     files = get_files_from_folder(FOLDER_ID)
     audio_exts = (".mp3", ".wav", ".flac", ".ogg", ".m4a")
     audio_files = [f for f in files if f["name"].lower().endswith(audio_exts)]
 
-    print(f"🎵 Найдено {len(audio_files)} аудиофайлов.")
+    print(f"🎵 Found {len(audio_files)} audio files.")
     for f in audio_files:
         download_file(f["id"], f["name"])
