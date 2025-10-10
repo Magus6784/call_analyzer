@@ -1,66 +1,159 @@
 import os
+import re
 import json
-from text_cleaner import load_and_clean_text
-from transformers import pipeline
-import torch  # для перевірки наявності GPU
+from datetime import datetime, timedelta
 
-# Папки
-INPUT_FOLDER = "transcripts"
-OUTPUT_FOLDER = "analysis_results"
-os.makedirs(OUTPUT_FOLDER, exist_ok=True)
+CLEANED_FOLDER = "cleaned"
+ANALYSIS_FOLDER = "analysis"
+os.makedirs(ANALYSIS_FOLDER, exist_ok=True)
 
-# Промпт для аналізу
-PROMPT = (
-    "Проаналізуй цей текст та виділи ключові дані за наступними пунктами:\n"
-    "Дата дзвінка. Тип звернення. Менеджер. Початок розмови/привітання, "
-    "Чи дізнався менеджер кузов автомобіля, рік автомобіля, пробіг, "
-    "Пропозиція про комплексну діагностику, Дізнався які роботи робилися раніше, "
-    "Запис на сервіс Дата зустрічі, Завершення розмови прощання, "
-    "Яка робота з топ 100, Результат, Запчастини, Коментар.\n"
-    "Текст: "
-)
 
-def analyze_text_file(file_path, chunk_size=500):
-    """
-    Аналізує текстовий файл за допомогою ІІ, створює JSON з результатом.
-    """
-    # Завантажуємо та очищуємо текст
-    raw_text = load_and_clean_text(file_path)
-    if not raw_text.strip():
-        print(f"Файл {file_path} порожній після очищення.")
-        return
+def extract_field(patterns, text, default="—"):
+    """Ищет первый совпадающий шаблон в тексте"""
+    for p in patterns:
+        match = re.search(p, text, re.IGNORECASE)
+        if match:
+            # безопасно вернуть group(1) или весь матч
+            val = match.group(1) if match.lastindex and match.group(1) else match.group(0)
+            return val.strip()
+    return default
 
-    # Розбиваємо на чанки
-    chunks = [raw_text[i:i+chunk_size] for i in range(0, len(raw_text), chunk_size)]
 
-    # Визначаємо пристрій: GPU, якщо є, інакше CPU
-    device = 0 if torch.cuda.is_available() else -1
-    print(f"Використовується пристрій: {'GPU' if device==0 else 'CPU'}")
 
-    # Ініціалізація моделі (text2text-generation)
-    analyzer = pipeline("text2text-generation", model="google/flan-t5-large", device=device)
+def parse_car_info(text):
+    text_lower = text.lower()
+    # Марка
+    brand = extract_field([r"\b(бмв|audi|toyota|mercedes|ford|volkswagen|nissan)\b"], text_lower, "—").title()
+    # Модель или кузов
+    model = extract_field([r"\b(?:модель|моделі|X\d{1,2})\s*(\w+)?", r"\b(X\d{1,2})\b"], text, "—")
+    # Кузов
+    body = extract_field([r"\b(\d{1,2}(?:-й|–й)?)\b"], text, "—")
+    # Год
+    year = extract_field([r"(\d{4})\s*-го\s*року"], text)
+    # Пробег
+    mileage = extract_field([r"пробіг.*?(\d{1,4})", r"(\d{1,4})\s*км"], text)
+    return brand, model, body, year, mileage
 
-    analysis_result = []
-    for idx, chunk in enumerate(chunks, 1):
-        print(f"Обробляємо чанк {idx}/{len(chunks)} ...")
-        try:
-            # Генерація тексту з обмеженням max_new_tokens
-            response = analyzer(PROMPT + chunk, max_new_tokens=400, do_sample=False)[0]['generated_text']
-            analysis_result.append(response)
-        except Exception as e:
-            print(f"Помилка при аналізі чанка {idx}: {e}")
 
-    # Зберігаємо результат
-    base_name = os.path.splitext(os.path.basename(file_path))[0]
-    output_path = os.path.join(OUTPUT_FOLDER, base_name + "_analysis.json")
-    with open(output_path, "w", encoding="utf-8") as f:
-        json.dump({file_path: analysis_result}, f, ensure_ascii=False, indent=4)
+def parse_service_date(text, file_date):
+    # Ищем день и время в тексте
+    day_match = re.search(r"(понеділок|вівторок|середа|четверг|п’ятниця|субота|неділя)", text.lower())
+    time_match = re.search(r"(\d{1,2})(?:[:.]00)?", text)  # простая попытка найти часы
+    if day_match:
+        # Для упрощения — просто возвращаем день недели и час
+        service_day = day_match.group(1)
+        hour = int(time_match.group(1)) if time_match else 10
+        service_date = f"{service_day}, {hour}:00"
+        return service_date
+    return "—"
 
-    print(f"Аналіз файлу {file_path} завершено. Результат збережено у {output_path}")
-    return output_path
+
+def analyze_text(text: str, filename: str):
+    text_lower = text.lower()
+
+    # Дата звонка из имени файла
+    file_date_match = re.search(r"(\d{4}-\d{2}-\d{2})_(\d{2})-(\d{2})", filename)
+    if file_date_match:
+        file_date = datetime(
+            int(file_date_match.group(1)[:4]),
+            int(file_date_match.group(1)[5:7]),
+            int(file_date_match.group(1)[8:10]),
+            int(file_date_match.group(2)),
+            int(file_date_match.group(3))
+        )
+    else:
+        file_date = datetime.now()
+
+    date_from_file = file_date.strftime("%Y-%m-%d %H:%M")
+
+    # Идентификация
+    call_type = "Запис на сервіс" if "діагностика" in text_lower or "запис" in text_lower else "Інше"
+    manager_name = extract_field([r"менеджер[^\w]+([а-яіїєґa-z'\- ]{2,20})"], text, "невідомо").title()
+
+    # Начало и завершение
+    start = "Да" if len(text.strip()) > 0 else "Ні"
+    end = "Да" if re.search(r"(дякую|до побачення|гарного дня|спасибо|до свидания)", text_lower) else "Ні"
+
+    # Автомобиль
+    brand, model, body, year, mileage = parse_car_info(text)
+
+    # Запись на сервис
+    service_date = parse_service_date(text, file_date)
+
+    # Доп. продажи
+    offered_diagnostic = "Так" if "комплексна діагностика" in text_lower else "Ні"
+    asked_past_work = "Так" if re.search(r"(робилося|раніше|останн(ій|я))", text_lower) else "Ні"
+
+    # Дальнейшая коммуникация
+    further_contact = "Так" if re.search(r"(телеграм|зателефонувати|зв'язок|вийду на зв'язок|скіну)", text_lower) else "Ні"
+
+    # Результат
+    result_type = "запис підтверджено" if "запис" in text_lower or "домов" in text_lower else "невідомо"
+
+    return {
+        "Ідентифікація": {
+            "Дата": date_from_file,
+            "Тип звернення": call_type,
+            "Номер телефону": "—",
+            "Філія": "—",
+            "Ім’я менеджера": manager_name,
+        },
+        "Скрипт": {
+            "Початок розмови": start,
+            "Запис на сервіс, Дата": service_date,
+            "Завершення розмови": end,
+        },
+        "Інформація про автомобіль": {
+            "Марка": brand,
+            "Модель": model,
+            "Кузов": body,
+            "Рік": year,
+            "Пробіг": mileage,
+        },
+        "ДОП продажі": {
+            "Пропозиція про комплексну діагностику": offered_diagnostic,
+            "Дізнався які роботи робилися раніше": asked_past_work
+        },
+        "Інфо": {
+            "Яка робота з топ 100 робіт": "—",
+            "Чи дотримувався всіх інструкцій з топ 100 робіт": "—",
+            "Яких рекомендацій менеджер не дотримувався з топ 100 робіт": "—"
+        },
+        "Результат": {
+            "Дата": date_from_file,
+            "Тип звернення": call_type,
+            "Запчастини": "—",
+            "Коментар": result_type,
+            "Дальнейша комунікація": further_contact
+        },
+    }
+
+
+def analyze_all_texts():
+    txt_files = [f for f in os.listdir(CLEANED_FOLDER) if f.endswith(".txt")]
+    print(f"🔍 Знайдено {len(txt_files)} очищених файлів.\n")
+
+    for i, file in enumerate(txt_files, 1):
+        with open(os.path.join(CLEANED_FOLDER, file), "r", encoding="utf-8") as f:
+            text = f.read()
+
+        analyzed = analyze_text(text, file)
+        result = {
+            "meta": {
+                "file": file,
+                "analyzed_at": datetime.now().isoformat(timespec="seconds"),
+            },
+            "data": analyzed,
+        }
+
+        out_path = os.path.join(ANALYSIS_FOLDER, file.replace(".txt", ".json"))
+        with open(out_path, "w", encoding="utf-8") as f:
+            json.dump(result, f, ensure_ascii=False, indent=4)
+
+        print(f"[{i}/{len(txt_files)}] ✅ Проаналізовано: {file}")
+
+    print("\n✅ Усі файли оброблено!")
 
 
 if __name__ == "__main__":
-    txt_files = [os.path.join(INPUT_FOLDER, f) for f in os.listdir(INPUT_FOLDER) if f.endswith(".txt")]
-    for txt_file in txt_files:
-        analyze_text_file(txt_file)
+    analyze_all_texts()

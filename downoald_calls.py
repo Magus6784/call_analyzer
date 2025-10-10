@@ -54,3 +54,7 @@ def download_all():
     print(f"🎵 Found {len(audio_files)} audio files.")
     for f in audio_files:
         download_file(f["id"], f["name"])
+
+
+if __name__ == "__main__":
+    download_all()
